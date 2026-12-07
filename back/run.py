@@ -19,13 +19,16 @@ CORS(app)
 predictor = None
 
 
-def compute_hierarchical_probs_inference(logits, ancestry_matrix, brother_matrix, single_child_mask):
+def compute_hierarchical_probs_inference(logits, ancestry_matrix, brother_matrix, single_child_mask,
+                                         known_ancestors_mask=None):
     eps = 1e-7
     sig_probs = torch.sigmoid(logits)
     exp_logits = torch.exp(torch.clamp(logits, max=12.0))
     brother_sums = torch.sparse.mm(brother_matrix, exp_logits.t()).t()
     softmax_probs = exp_logits / (1.0 + brother_sums + eps)
     cond_probs = torch.where(single_child_mask.unsqueeze(0), sig_probs, softmax_probs)
+    if known_ancestors_mask is not None:
+        cond_probs = torch.where(known_ancestors_mask, torch.tensor(1.0, device=logits.device), cond_probs)
     cond_probs = torch.clamp(cond_probs, min=eps, max=1.0)
     log_cond_probs = torch.log(cond_probs)
     hierarchical_log_probs = log_cond_probs + torch.sparse.mm(ancestry_matrix, log_cond_probs.t()).t()
@@ -33,11 +36,13 @@ def compute_hierarchical_probs_inference(logits, ancestry_matrix, brother_matrix
     return p_h
 
 
-def hierarchical_predict(model, x, parent_to_children, ancestry_matrix, brother_matrix, single_child_mask, threshold):
+def hierarchical_predict(model, x, parent_to_children, ancestry_matrix, brother_matrix, single_child_mask, threshold,
+                         start_node_indices=None, known_ancestors_masks=None):
     model.eval()
     with torch.no_grad():
         logits = model(x)
-        probs = compute_hierarchical_probs_inference(logits, ancestry_matrix, brother_matrix, single_child_mask)
+        probs = compute_hierarchical_probs_inference(logits, ancestry_matrix, brother_matrix, single_child_mask,
+                                                     known_ancestors_masks)
         probs_np_batch = probs.cpu().numpy()
         batch_size = probs_np_batch.shape[0]
         num_snps = ancestry_matrix.size(0)
@@ -48,17 +53,23 @@ def hierarchical_predict(model, x, parent_to_children, ancestry_matrix, brother_
         for b in range(batch_size):
             probs_np = probs_np_batch[b]
             final_active_mask = np.zeros(num_snps, dtype=bool)
-            if len(root_indices) == 1:
-                curr_node = root_indices[0]
-                if probs_np[curr_node] < threshold:
-                    continue
+            start_idx = start_node_indices[b] if start_node_indices is not None else None
+            if start_idx is not None:
+                curr_node = start_idx
+                final_active_mask[curr_node] = True
+                probs_np[curr_node] = 1.0
             else:
-                root_probs = [probs_np[r_idx] for r_idx in root_indices]
-                max_idx = np.argmax(root_probs)
-                curr_node = root_indices[max_idx]
-                if root_probs[max_idx] < threshold:
-                    continue
-            final_active_mask[curr_node] = True
+                if len(root_indices) == 1:
+                    curr_node = root_indices[0]
+                    if probs_np[curr_node] < threshold:
+                        continue
+                else:
+                    root_probs = [probs_np[r_idx] for r_idx in root_indices]
+                    max_idx = np.argmax(root_probs)
+                    curr_node = root_indices[max_idx]
+                    if root_probs[max_idx] < threshold:
+                        continue
+                final_active_mask[curr_node] = True
             while True:
                 children = parent_to_children.get(curr_node, [])
                 if not children:
@@ -97,10 +108,24 @@ class GeneticSingleModel:
         self.num_str_markers = len(config.EXTENDED_STR_COLS)
         self.max_allele_val = config.MAX_ALLELE
         self.embedding_dim = config.EMBEDDING_DIM
+        self.snp_lookup = {}
+
+    def resolve_snp_index(self, snp_query):
+        if not snp_query or not isinstance(snp_query, str):
+            return None
+        q = snp_query.strip().upper()
+        if '-' not in q or q.endswith('*'):
+            return None
+        return self.snp_lookup.get(q)
 
     def load_model(self):
         with open(os.path.join(config.MODEL_DIR, "snp_list.json"), "r", encoding="utf-8") as f:
             self.sorted_snps = json.load(f)
+            self.snp_lookup = {
+                name.upper(): idx
+                for idx, name in enumerate(self.sorted_snps)
+                if '-' in name and not name.endswith('*')
+            }
         with open(os.path.join(config.MODEL_DIR, "parent_indices.json"), "r", encoding="utf-8") as f:
             self.parent_indices = json.load(f)
         output_dim = len(self.sorted_snps)
@@ -178,14 +203,30 @@ def process_batch_dicts(samples_list):
     return features, masks
 
 
-def run_inference_for_batch(haplotypes_list, threshold):
+def run_inference_for_batch(haplotypes_list, threshold, known_snps_list=None):
     features, masks = process_batch_dicts(haplotypes_list)
     inputs = np.hstack([features.astype(np.float32), masks.astype(np.float32)])
     inputs_tensor = torch.tensor(inputs, dtype=torch.float32).to(config.DEVICE)
+    start_indices = []
+    has_known = False
+    num_snps = len(predictor.sorted_snps)
+    known_ancestors_masks = torch.zeros((len(haplotypes_list), num_snps), dtype=torch.bool, device=config.DEVICE)
+    for b in range(len(haplotypes_list)):
+        snp_query = known_snps_list[b] if known_snps_list and b < len(known_snps_list) else None
+        idx = predictor.resolve_snp_index(snp_query)
+        start_indices.append(idx)
+        if idx is not None:
+            has_known = True
+            curr = idx
+            while curr != -1:
+                known_ancestors_masks[b, curr] = True
+                curr = predictor.parent_indices[curr]
     probs_batch = hierarchical_predict(
         predictor.model, inputs_tensor, predictor.parent_to_children,
         predictor.ancestry_matrix, predictor.brother_matrix, predictor.single_child_mask,
-        threshold
+        threshold,
+        start_node_indices=start_indices if has_known else None,
+        known_ancestors_masks=known_ancestors_masks if has_known else None
     )
     response_data = []
     for b in range(len(haplotypes_list)):
@@ -206,9 +247,16 @@ def predict_snp():
     try:
         threshold_param = req_json['confidence']
         haplotype_input = req_json['haplotype']
+        known_snp_input = req_json.get('known_snp', None)
         if not isinstance(haplotype_input, dict):
             return jsonify({'status': 'error', 'message': 'Поле "haplotype" должно быть dict'}), 400
-        results = run_inference_for_batch([haplotype_input], threshold_param)
+        if known_snp_input and str(known_snp_input).strip():
+            if predictor.resolve_snp_index(str(known_snp_input)) is None:
+                return jsonify({
+                    'status': 'error',
+                    'message': f'SNP "{known_snp_input}" не найден в базе дерева модели.'
+                }), 400
+        results = run_inference_for_batch([haplotype_input], threshold_param, [known_snp_input])
         return jsonify(results[0])
     except Exception as e:
         traceback.print_exc()

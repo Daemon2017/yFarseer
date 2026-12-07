@@ -27,6 +27,18 @@ function handleParse() {
 
 async function handlePredict() {
   const confidence = document.getElementById("confidence-level").value;
+  const knownSnpEl = document.getElementById("known-snp");
+  const knownSnp = knownSnpEl ? knownSnpEl.value.trim() : "";
+  if (knownSnp !== "") {
+    const snpPattern = /^[A-Za-z0-9]+-[A-Za-z0-9_.]+$/;
+    if (knownSnp.includes("*") || !snpPattern.test(knownSnp)) {
+      updateTreeStatus(
+        'Неверный формат SNP. Укажите в формате "гаплогруппа-субклад" (например, I-CTS10228 или R-Z92) без символа парагруппы (*).',
+        "status-error"
+      );
+      return;
+    }
+  }
   const treeResultContainer = document.getElementById("tree-result");
   const haplotypeData = {};
   RAW_CSV_COLS.forEach(marker => {
@@ -44,6 +56,9 @@ async function handlePredict() {
     confidence: parseFloat(confidence),
     haplotype: haplotypeData
   };
+  if (knownSnp !== "") {
+    payload.known_snp = knownSnp;
+  }
   updateTreeStatus("Выполняется запрос к серверу прогнозирования...", "status-loading");
   try {
     const resultData = await fetchPrediction(payload);

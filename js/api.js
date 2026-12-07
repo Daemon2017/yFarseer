@@ -13,7 +13,8 @@ async function fetchPrediction(payload) {
     });
     clearTimeout(timeoutId);
     if (!response.ok) {
-      throw new Error(`Сервер ответил ошибкой: ${response.status} ${response.statusText}`);
+      const errData = await response.json().catch(() => ({}));
+      throw new Error(errData.message || `HTTP error! status: ${response.status}`);
     }
     return await response.json();
   } catch (error) {
